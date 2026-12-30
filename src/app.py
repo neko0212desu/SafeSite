@@ -831,29 +831,39 @@ def get_local_detector() -> SafetyDetector:
 
 
 def check_health() -> dict:
-    if not API_URL:
-        det = get_local_detector()
-        return {
-            "online": True,
-            "ready": det.is_loaded,
-            "telegram_ready": telegram_bot.is_configured(),
-        }
-    try:
-        resp = requests.get(f"{API_URL}/health", timeout=20)
-        resp.raise_for_status()
-        data = resp.json()
-        return {
-            "online": True,
-            "ready": bool(data.get("model_loaded")),
-            "telegram_ready": bool(data.get("telegram_configured")),
-        }
-    except Exception:
-        return {"online": False, "ready": False, "telegram_ready": False}
-
-
-def run_image_check(img_bytes: bytes, img_name: str, img_mime: str, send_alert: bool) -> dict:
-    """Run image PPE check via remote API if configured, otherwise in-process."""
     if API_URL:
+        try:
+            resp = requests.get(f"{API_URL}/health", timeout=5)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("model_loaded"):
+                return {
+                    "online": True,
+                    "ready": True,
+                    "telegram_ready": bool(data.get("telegram_configured")),
+                    "remote": True,
+                }
+        except Exception:
+            pass
+
+    det = get_local_detector()
+    return {
+        "online": True,
+        "ready": det.is_loaded,
+        "telegram_ready": telegram_bot.is_configured(),
+        "remote": False,
+    }
+
+
+def run_image_check(
+    img_bytes: bytes,
+    img_name: str,
+    img_mime: str,
+    send_alert: bool,
+    use_remote: bool = False,
+) -> dict:
+    """Run image PPE check via remote API if healthy, otherwise in-process."""
+    if use_remote and API_URL:
         resp = requests.post(
             f"{API_URL}/detect",
             files={"file": (img_name, img_bytes, img_mime)},
@@ -1013,9 +1023,9 @@ def iter_local_video_events(
             os.remove(tmp_path)
 
 
-def send_alert_image(raw_bytes: bytes, filename: str, mime: str) -> dict:
-    """Send a Telegram safety alert via remote API if configured, otherwise in-process."""
-    if API_URL:
+def send_alert_image(raw_bytes: bytes, filename: str, mime: str, use_remote: bool = False) -> dict:
+    """Send a Telegram safety alert via remote API if healthy, otherwise in-process."""
+    if use_remote and API_URL:
         return requests.post(
             f"{API_URL}/alert",
             files={"file": (filename, raw_bytes, mime)},
@@ -1389,7 +1399,13 @@ with tab_image:
         if st.button("Check Image", type="primary", disabled=(not health["ready"] or img_bytes is None), key="check_img_btn"):
             with st.spinner("Scanning image for all workers, helmets, and safety vests..."):
                 try:
-                    data = run_image_check(img_bytes, img_name, img_mime, auto_alert)
+                    data = run_image_check(
+                        img_bytes,
+                        img_name,
+                        img_mime,
+                        auto_alert,
+                        use_remote=health.get("remote", False),
+                    )
                     st.session_state["img_result"] = data
                     st.session_state["img_checked_at"] = datetime.now().strftime("%H:%M:%S")
                     s = data.get("summary", {})
@@ -1480,7 +1496,12 @@ with tab_image:
             if st.button("Send Alert to Safety Team", key="photo_alert_btn"):
                 with st.spinner("Sending photo alert..."):
                     try:
-                        r = send_alert_image(img_bytes, img_name, img_mime)
+                        r = send_alert_image(
+                            img_bytes,
+                            img_name,
+                            img_mime,
+                            use_remote=health.get("remote", False),
+                        )
                         if r.get("alert_sent"):
                             st.success("Alert sent.")
                         else:
@@ -1550,7 +1571,7 @@ with tab_video:
                 final_summary = None
 
                 def _event_stream():
-                    if API_URL:
+                    if health.get("remote") and API_URL:
                         with requests.post(
                             f"{API_URL}/detect-video-stream",
                             files={"file": (vid_name, vid_bytes, vid_mime)},
@@ -1652,7 +1673,12 @@ with tab_video:
                     with st.spinner("Sending key-frame alert..."):
                         try:
                             raw_bytes = base64.b64decode(vres["raw_keyframe_b64"])
-                            r = send_alert_image(raw_bytes, "keyframe.jpg", "image/jpeg")
+                            r = send_alert_image(
+                                raw_bytes,
+                                "keyframe.jpg",
+                                "image/jpeg",
+                                use_remote=health.get("remote", False),
+                            )
                             if r.get("alert_sent"):
                                 st.success("Alert sent.")
                             else:
