@@ -25,10 +25,6 @@ def get_api_url() -> str:
 
 API_URL = get_api_url()
 FRONTEND_LOG_PATH = Path("outputs/frontend_safety_log.csv")
-SAMPLES = {
-    "Sample: Compliant Workers": Path("samples/case1_compliant.jpg"),
-    "Sample: Missing Safety Gear": Path("samples/case2_violation.jpg"),
-}
 
 st.set_page_config(
     page_title="SafeSite – Workplace Safety Checker",
@@ -343,30 +339,16 @@ tab_photo, tab_video, tab_logs = st.tabs(["📷 Check a Photo", "🎥 Check a Vi
 # TAB 1: CHECK A PHOTO
 # ========================
 with tab_photo:
-    source_choice = st.radio(
-        "Choose how you want to provide a photo:",
-        ["Upload my own photo", *SAMPLES.keys()],
-        horizontal=True,
-    )
-
     image_bytes = None
     filename = "site_photo.jpg"
 
-    if source_choice == "Upload my own photo":
-        uploaded_img = st.file_uploader(
-            "Select a construction site photo (JPG or PNG)",
-            type=["jpg", "jpeg", "png"],
-        )
-        if uploaded_img:
-            image_bytes = uploaded_img.read()
-            filename = uploaded_img.name
-    else:
-        sample_path = SAMPLES[source_choice]
-        if sample_path.exists():
-            image_bytes = sample_path.read_bytes()
-            filename = sample_path.name
-        else:
-            st.warning("This sample photo could not be found.")
+    uploaded_img = st.file_uploader(
+        "Select a construction site photo (JPG or PNG)",
+        type=["jpg", "jpeg", "png"],
+    )
+    if uploaded_img:
+        image_bytes = uploaded_img.read()
+        filename = uploaded_img.name
 
     if image_bytes:
         col_orig, col_res = st.columns(2)
@@ -448,7 +430,7 @@ with tab_photo:
                             st.error("Failed to send the notification. Please try again.")
     else:
         st.markdown(
-            '<div class="helper-box">Choose a photo above (or pick a sample photo) to start a safety check.</div>',
+            '<div class="helper-box">Upload a photo above to start a safety check.</div>',
             unsafe_allow_html=True,
         )
 
