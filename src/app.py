@@ -12,8 +12,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
-
-API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
+API_URL = "https://safesite-api.onrender.com"
 FRONTEND_LOG_PATH = Path("outputs/frontend_safety_log.csv")
 SAMPLES = {
     "Sample: Compliant Workers": Path("samples/case1_compliant.jpg"),
