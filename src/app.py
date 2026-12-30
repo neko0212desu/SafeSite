@@ -362,7 +362,7 @@ with tab_photo:
         col_orig, col_res = st.columns(2)
         with col_orig:
             st.subheader("Original Photo")
-            st.image(image_bytes, use_container_width=True)
+            st.image(image_bytes, width="stretch")
 
         if st.button("Check Photo for Safety", type="primary", disabled=not health["ready"]):
             with st.spinner("Checking photo for helmets and safety vests..."):
@@ -394,7 +394,7 @@ with tab_photo:
             with col_res:
                 st.subheader("Checked Photo")
                 annotated = base64.b64decode(result["annotated_image_b64"])
-                st.image(annotated, use_container_width=True)
+                st.image(annotated, width=True)
 
             render_status_banner(result["status"], result.get("violations", []), is_video=False)
 
@@ -417,7 +417,7 @@ with tab_photo:
                 st.subheader("Worker-by-Worker Summary")
                 st.dataframe(
                     format_worker_rows(result["workers"]),
-                    use_container_width=True,
+                    width=True,
                     hide_index=True,
                 )
 
@@ -488,7 +488,7 @@ with tab_video:
         if vres and st.session_state.get("video_name") == vname:
             with col_frame:
                 st.subheader("Key Moment Checked")
-                st.image(base64.b64decode(vres["keyframe_b64"]), use_container_width=True)
+                st.image(base64.b64decode(vres["keyframe_b64"]), width=True)
 
             render_status_banner(vres["status"], vres.get("violations", []), is_video=True)
 
@@ -544,6 +544,6 @@ with tab_logs:
             mime="text/csv",
             type="primary",
         )
-        st.dataframe(log_rows, use_container_width=True, hide_index=True)
+        st.dataframe(log_rows, width=True, hide_index=True)
     else:
         st.info("No checks recorded yet. Check a photo or video to create your first CSV log entry.")
