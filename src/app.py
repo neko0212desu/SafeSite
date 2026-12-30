@@ -12,7 +12,18 @@ import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
-API_URL = "https://safesite-api.onrender.com"
+def get_api_url() -> str:
+    """Resolve the backend API URL from Streamlit secrets or environment variables."""
+    try:
+        secret_url = st.secrets.get("API_URL")
+        if secret_url:
+            return str(secret_url).strip().rstrip("/")
+    except Exception:
+        pass
+    return os.getenv("API_URL", "http://localhost:8000").strip().rstrip("/")
+
+
+API_URL = get_api_url()
 FRONTEND_LOG_PATH = Path("outputs/frontend_safety_log.csv")
 SAMPLES = {
     "Sample: Compliant Workers": Path("samples/case1_compliant.jpg"),
@@ -152,7 +163,7 @@ st.markdown(
 def check_system_health() -> dict:
     """Check if the background safety service is online."""
     try:
-        resp = requests.get(f"{API_URL}/health", timeout=3)
+        resp = requests.get(f"{API_URL}/health", timeout=20)
         resp.raise_for_status()
         data = resp.json()
         return {
