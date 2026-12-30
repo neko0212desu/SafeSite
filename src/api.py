@@ -11,8 +11,15 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
 
-from src.detector import SafetyDetector, log_alerts_csv, read_recent_alerts
+from src.detector import (
+    PersonTracker,
+    SafetyDetector,
+    draw_tracked_frame,
+    log_alerts_csv,
+    read_recent_alerts,
+)
 from src import telegram_bot
 
 app = FastAPI(title="SafeSite API", version="2.1.0")
