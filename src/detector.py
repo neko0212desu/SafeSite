@@ -191,7 +191,7 @@ class PersonTracker:
         self,
         iou_threshold: float = 0.20,
         min_appearance_sim: float = 0.45,
-        max_missed: int = 6,
+        max_missed: int = 4,
     ):
         self.iou_threshold = iou_threshold
         self.min_appearance_sim = min_appearance_sim
@@ -257,11 +257,12 @@ class PersonTracker:
             }
             self.seen_ids.add(best_tid)
 
+            vlist = w.get("violations", [])
             if w["status"] == "VIOLATION":
                 self.violator_ids.add(best_tid)
-            if "Missing Helmet" in w.get("violations", []):
+            if any(v in ("Helmet", "Missing Helmet") for v in vlist):
                 self.no_helmet_ids.add(best_tid)
-            if "Missing Safety Vest" in w.get("violations", []):
+            if any(v in ("Vest", "Missing Safety Vest") for v in vlist):
                 self.no_vest_ids.add(best_tid)
 
             tracked_workers.append({**w, "track_id": best_tid})
@@ -316,7 +317,7 @@ def draw_tracked_frame(
     cv2.rectangle(annotated, (0, 0), (annotated.shape[1], 36), (15, 23, 42), -1)
     cv2.putText(annotated, hud_text, (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
-    ok, jpeg = cv2.imencode(".jpg", annotated)
+    ok, jpeg = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
     return jpeg.tobytes() if ok else b""
 
 
@@ -419,11 +420,11 @@ class SafetyDetector:
         self,
         image_bgr: np.ndarray,
         conf: float = 0.28,
-        violation_conf: float = 0.30,
+        violation_conf: float = 0.20,
         person_conf: float = 0.22,
-        imgsz: int = 1280,
+        imgsz: int = 800,
     ) -> dict:
-        """Run PPE detection at imgsz=1280 so distant/background workers are detected accurately."""
+        """Run PPE detection with high-recall violation_conf=0.20 for no_helmet/no_vest."""
         if not self.is_loaded:
             raise FileNotFoundError(f"Model not found at '{self.model_path}'. Run 'python scripts/train.py' first.")
 

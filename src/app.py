@@ -908,7 +908,7 @@ def iter_local_video_events(
     vid_bytes: bytes,
     vid_name: str,
     send_alert: bool,
-    sample_fps: float = 4.0,
+    sample_fps: float = 2.0,
 ):
     """Yield live frame events and final summary directly in-process for Streamlit-only deployment."""
     det = get_local_detector()
@@ -943,7 +943,7 @@ def iter_local_video_events(
                 break
 
             if frame_idx % step == 0:
-                res = det.detect(frame, imgsz=800)
+                res = det.detect(frame, conf=0.28, violation_conf=0.20, imgsz=640)
                 tracked_workers = tracker.update(res["workers"], frame)
                 summary = tracker.summary()
                 sampled_frames += 1
@@ -1325,7 +1325,6 @@ st.markdown(
         '<div class="ss-brand-sub">Construction PPE Compliance</div></div>',
         '</div>',
         '<div class="ss-status-group">',
-        f'<span class="ss-chip">{html.escape(datetime.now().strftime("%d %b %Y"))}</span>',
         f'<span class="ss-chip"><span class="ss-dot {alert_dot}"></span>{html.escape(alert_label)}</span>',
         f'<span class="ss-chip {service_cls}"><span class="ss-dot {service_dot}"></span>{html.escape(service_label)}</span>',
         '</div></div>',
@@ -1575,7 +1574,7 @@ with tab_video:
                         with requests.post(
                             f"{API_URL}/detect-video-stream",
                             files={"file": (vid_name, vid_bytes, vid_mime)},
-                            data={"send_alert": str(auto_alert).lower(), "sample_fps": "4.0"},
+                            data={"send_alert": str(auto_alert).lower(), "sample_fps": "2.0"},
                             stream=True,
                             timeout=360,
                         ) as resp:
@@ -1584,7 +1583,7 @@ with tab_video:
                                 if raw_line:
                                     yield json.loads(raw_line)
                     else:
-                        yield from iter_local_video_events(vid_bytes, vid_name, auto_alert, sample_fps=4.0)
+                        yield from iter_local_video_events(vid_bytes, vid_name, auto_alert, sample_fps=2.0)
 
                 for event in _event_stream():
                     if event.get("type") == "error":

@@ -447,9 +447,9 @@ def get_video_output(filename: str):
 @app.post("/detect-video-stream")
 async def detect_video_stream(
     file: UploadFile = File(...),
-    conf: float = Form(0.30),
+    conf: float = Form(0.28),
     violation_conf: float = Form(0.20),
-    sample_fps: float = Form(4.0),
+    sample_fps: float = Form(2.0),
     send_alert: bool = Form(False),
 ):
     """Stream annotated video frames and dynamic per-person violator counts as NDJSON."""
@@ -491,7 +491,7 @@ async def detect_video_stream(
                     break
 
                 if frame_idx % step == 0:
-                    res = detector.detect(frame, conf=conf, violation_conf=violation_conf)
+                    res = detector.detect(frame, conf=conf, violation_conf=violation_conf, imgsz=640)
                     tracked_workers = tracker.update(res["workers"], frame)
                     summary = tracker.summary()
                     sampled_frames += 1
