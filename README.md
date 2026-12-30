@@ -1,9 +1,44 @@
 # SafeSite – AI-Based Construction Safety Monitoring System
 
-SafeSite checks construction site **photos and videos** to verify whether workers are wearing **helmets** and **safety vests**, logs every check to **CSV**, and can send instant **Telegram** alerts when safety gear is missing.
+SafeSite checks construction site **photos and videos** to verify whether workers are wearing **helmets** and **safety vests**, tracks unique workers and violators dynamically across video streams, logs every check to **CSV**, and sends instant **Telegram** alerts when safety gear is missing.
 
-- **Non-Technical Web UI (`src/app.py`)**: Clean, HTML/CSS-styled dashboard where users simply upload a photo or video, see plain-English safety results, and download their CSV safety log—without any raw detection tables or technical jargon.
-- **Technical Architecture (`docs/ARCHITECTURE.md`)**: Detailed breakdown of every component from backend (dataset, YOLO11s training, FastAPI, per-worker matching, Telegram bot, CLI tests) to front-end. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+---
+
+## System Architecture & Data Flow
+
+```text
+[Site Photo / Video]
+        │
+        ▼
+[src/app.py — Streamlit Console]
+  ├── Image Check (tab_image) ──(POST /detect)──────────────────┐
+  ├── Video Check (tab_video) ──(POST /detect-video-stream)─────┼──▶ [src/api.py — FastAPI Backend]
+  └── Safety Log  (tab_logs)  ──▶ outputs/frontend_safety_log.csv        │
+                                                                         ▼
+                                                               [src/detector.py]
+                                                                 ├── SafetyDetector (YOLO11s: models/best.pt)
+                                                                 ├── Per-worker PPE overlap matching
+                                                                 ├── PersonTracker (IoU + HSV torso appearance + edge-exit pruning)
+                                                                 └── Backend CSV: outputs/safety_alerts.csv
+                                                                         │
+                                                                         ▼ (optional / on violation)
+                                                               [src/telegram_bot.py — Telegram Bot API]
+```
+
+### Key Components
+1. **Frontend (`src/app.py`):** Streamlit inspection console with three tabs (**Image Check**, **Video Check**, **Safety Log (CSV)**). Resolves `API_URL` from `st.secrets["API_URL"]` or `.env`, streams live annotated frames from `/detect-video-stream`, and logs plain-English results to `outputs/frontend_safety_log.csv`.
+2. **Backend API (`src/api.py`):** FastAPI server exposing:
+   - `GET /health` — model and Telegram readiness check.
+   - `POST /detect` — single-image PPE detection and per-worker breakdown.
+   - `POST /detect-video-stream` — streams NDJSON annotated frames (`frame_b64`) and live unique-person violator counts, ending with a summary event.
+   - `POST /detect-video` & `GET /video-output/{filename}` — batch video annotation and file download.
+   - `POST /alert` & `GET /alerts` — manual Telegram alert trigger and backend CSV log retrieval.
+3. **Detection & Tracking Engine (`src/detector.py`):**
+   - `SafetyDetector`: Runs `yolo11s` (`models/best.pt`) with dual thresholds (`conf=0.30` for `Person`/`helmet`/`vest`, `violation_conf=0.20` for `no_helmet`/`no_vest`) and associates PPE boxes to each `Person` (`min_overlap=0.50`).
+   - `PersonTracker`: Distinguishes individual workers across video frames using bounding-box IoU, normalized center distance, HSV torso color histograms, and frame-edge exit pruning so unique violators are counted accurately without extra model overhead.
+4. **Telegram Alerting (`src/telegram_bot.py`):** Posts annotated violation snapshots and summary captions to a configured Telegram group via `sendPhoto`.
+
+For deeper component details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -12,10 +47,10 @@ SafeSite checks construction site **photos and videos** to verify whether worker
 ```text
 safesite/
 ├── src/
-│   ├── api.py              # FastAPI backend (/health, /detect, /detect-video, /alert, /alerts)
-│   ├── app.py              # Clean Streamlit + HTML/CSS frontend for non-technical users
-│   ├── detector.py         # YOLO inference, per-worker PPE matching & backend CSV logging
-│   └── telegram_bot.py     # Send violation photo alerts to a Telegram group
+│   ├── api.py              # FastAPI backend (/health, /detect, /detect-video, /detect-video-stream, /alert, /alerts)
+│   ├── app.py              # Streamlit inspection console (Image Check, Live Video Check, Safety Log)
+│   ├── detector.py         # SafetyDetector (YOLO11s), PersonTracker (IoU + HSV), & backend CSV logging
+│   └── telegram_bot.py     # Telegram Bot API alert sender
 ├── scripts/
 │   ├── data.yaml           # 5-class YOLO dataset configuration
 │   └── train.py            # Train YOLO11s and save models/best.pt
@@ -23,13 +58,13 @@ safesite/
 │   ├── test_cases.py       # End-to-end image test cases (compliant vs violation)
 │   └── test_videos.py      # End-to-end video test runner
 ├── docs/
-│   ├── ARCHITECTURE.md     # Full technical documentation (backend to front-end)
+│   ├── ARCHITECTURE.md     # Technical component guide
 │   └── WINDOWS_SETUP.md    # Windows setup & run guide
+├── assets/                 # UI banner and PPE reference assets
+├── .streamlit/config.toml  # Streamlit theme configuration
 ├── models/best.pt          # Trained 5-class YOLO11s weights
 ├── samples/                # Sample images and videos for testing
-├── .env.example            # Example environment variables
-├── .gitignore
-├── README.md
+├── run_windows.bat         # Windows launcher script
 └── requirements.txt        # Python dependencies
 ```
 
@@ -43,17 +78,17 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Create a `.env` file in the project root if you want Telegram alerts or a custom API URL:
+Create a `.env` file in the project root (optional for local defaults; required for Telegram alerts):
 
 ```env
 API_URL=http://localhost:8000
 TELEGRAM_BOT_TOKEN=your_bot_token_here
-TELEGRAM_CHAT_ID=your_group_chat_token_id
+TELEGRAM_CHAT_ID=-1001234567890
 ```
 
 ---
 
-## 2. Run Backend & Frontend
+## 2. Running Locally (Backend + Frontend)
 
 Open **two terminals** (both with `.venv` activated):
 
@@ -67,14 +102,16 @@ uvicorn src.api:app --host 0.0.0.0 --port 8000 --reload
 streamlit run src/app.py
 ```
 
-Open `http://localhost:8501` in your browser to use the **Workplace Safety Checker**.
+Open `http://localhost:8501` in your browser.
+- On **Windows**, you can also use `run_windows.bat`.
+- Check `http://localhost:8000/health` to confirm `model_loaded: true`.
 
 ---
 
 ## 3. CSV Safety Logs
 
-- **Frontend Log (`outputs/frontend_safety_log.csv`)**: Automatically records every photo and video check in plain English (`Date`, `Time`, `File Checked`, `Check Type`, `Safety Result`, `Workers Spotted`, `Issues Found`) and can be downloaded directly from the **Safety Log (CSV)** tab in the UI.
-- **Backend Alert Log (`outputs/safety_alerts.csv`)**: Records granular per-worker status rows from the API and test scripts.
+- **Frontend Log (`outputs/frontend_safety_log.csv`):** Records every image and video check (`Date`, `Time`, `Source`, `File`, `Result`, `Safe Workers`, `Total Workers`, `Missing Gear`) and can be filtered or downloaded from the **Safety Log (CSV)** tab.
+- **Backend Alert Log (`outputs/safety_alerts.csv`):** Records granular per-worker status rows from the API and test scripts.
 
 ---
 
@@ -98,13 +135,16 @@ Open `http://localhost:8501` in your browser to use the **Workplace Safety Check
 ## 5. Telegram Group Alerts
 
 1. Open Telegram, search for **@BotFather**, send `/newbot`, and copy the **Bot Token**.
-2. Create a Telegram group and **add your bot** to the group.
+2. Create a Telegram group and add your bot to the group.
 3. Send a message in the group, then visit `https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getUpdates` to copy the negative group `"id"`.
-4. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to `.env` and restart FastAPI.
+4. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` to `.env` (or your host's environment variables) and restart FastAPI.
 
 ---
 
 ## 6. Deployment
 
-- **Backend (FastAPI)**: Deploy on Render, Railway, or any Python host with `uvicorn src.api:app --host 0.0.0.0 --port 8000`. Include `models/best.pt` and set `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` as environment variables.
-- **Frontend (Streamlit)**: Deploy `src/app.py` on Streamlit Community Cloud (`streamlit run src/app.py --server.port=8501 --server.address=0.0.0.0`) and set `API_URL` to your deployed FastAPI URL.
+- **Backend (FastAPI):** Host `uvicorn src.api:app --host 0.0.0.0 --port $PORT` with `models/best.pt` on a platform with sufficient RAM for PyTorch + YOLO11s (e.g., **Hugging Face Spaces Docker (16 GB RAM)**, **Railway**, or **Render**). Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the host's environment variables.
+- **Frontend (Streamlit Community Cloud):** Deploy `src/app.py` and set `API_URL` in **App Settings → Secrets**:
+  ```toml
+  API_URL = "https://your-backend-url"
+  ```

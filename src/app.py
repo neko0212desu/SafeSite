@@ -9,24 +9,57 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 
+import cv2
+import numpy as np
 import requests
 import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.detector import (  # noqa: E402
+    PersonTracker,
+    SafetyDetector,
+    draw_tracked_frame,
+    log_alerts_csv,
+)
+from src import telegram_bot  # noqa: E402
+
+
+def _sync_secrets_to_env() -> None:
+    """Copy Streamlit secrets into os.environ for helpers like telegram_bot."""
+    for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "MODEL_PATH"):
+        if not os.getenv(key):
+            try:
+                val = st.secrets.get(key)
+                if val:
+                    os.environ[key] = str(val).strip()
+            except Exception:
+                pass
+
+
+_sync_secrets_to_env()
+
+
 def get_api_url() -> str:
-    """Resolve the backend API URL from Streamlit secrets or environment variables."""
+    """Resolve optional external backend API URL; empty string means standalone Streamlit mode."""
     try:
         secret_url = st.secrets.get("API_URL")
         if secret_url:
             return str(secret_url).strip().rstrip("/")
     except Exception:
         pass
-    return os.getenv("API_URL", "http://localhost:8000").strip().rstrip("/")
+    return os.getenv("API_URL", "").strip().rstrip("/")
+
 
 API_URL = get_api_url()
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_LOG_PATH = PROJECT_ROOT / "outputs" / "frontend_safety_log.csv"
 ASSETS_DIR = PROJECT_ROOT / "assets"
 LOG_HEADERS = ["Date", "Time", "Source", "File", "Result", "Safe Workers", "Total Workers", "Missing Gear"]
@@ -791,7 +824,20 @@ div[role="radiogroup"] label {{
 # ---------------------------------------------------------------------------
 # Backend & Simple Log helpers
 # ---------------------------------------------------------------------------
+@st.cache_resource
+def get_local_detector() -> SafetyDetector:
+    """Load the YOLO11s model once per Streamlit process for standalone deployment."""
+    return SafetyDetector(model_path=str(PROJECT_ROOT / "models" / "best.pt"))
+
+
 def check_health() -> dict:
+    if not API_URL:
+        det = get_local_detector()
+        return {
+            "online": True,
+            "ready": det.is_loaded,
+            "telegram_ready": telegram_bot.is_configured(),
+        }
     try:
         resp = requests.get(f"{API_URL}/health", timeout=20)
         resp.raise_for_status()
@@ -803,6 +849,188 @@ def check_health() -> dict:
         }
     except Exception:
         return {"online": False, "ready": False, "telegram_ready": False}
+
+
+def run_image_check(img_bytes: bytes, img_name: str, img_mime: str, send_alert: bool) -> dict:
+    """Run image PPE check via remote API if configured, otherwise in-process."""
+    if API_URL:
+        resp = requests.post(
+            f"{API_URL}/detect",
+            files={"file": (img_name, img_bytes, img_mime)},
+            data={"send_alert": str(send_alert).lower()},
+            timeout=90,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    det = get_local_detector()
+    arr = np.frombuffer(img_bytes, dtype=np.uint8)
+    image_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        raise ValueError("Invalid image file.")
+
+    res = det.detect(image_bgr, imgsz=800)
+    log_alerts_csv(img_name or "upload.jpg", res["workers"], res["stray_violations"])
+
+    alert_sent = False
+    alert_message = ""
+    if send_alert and res["status"] == "VIOLATION":
+        alert_sent, alert_message = telegram_bot.send_safety_alert(
+            res["annotated_bytes"],
+            res["violations"],
+            res["counts"],
+        )
+
+    return {
+        "status": res["status"],
+        "counts": res["counts"],
+        "workers": res["workers"],
+        "violations": res["violations"],
+        "missing_gear": res["missing_gear"],
+        "summary": res["summary"],
+        "alert_sent": alert_sent,
+        "alert_message": alert_message,
+        "annotated_image_b64": base64.b64encode(res["annotated_bytes"]).decode("utf-8"),
+    }
+
+
+def iter_local_video_events(
+    vid_bytes: bytes,
+    vid_name: str,
+    send_alert: bool,
+    sample_fps: float = 4.0,
+):
+    """Yield live frame events and final summary directly in-process for Streamlit-only deployment."""
+    det = get_local_detector()
+    suffix = Path(vid_name or "video.mp4").suffix or ".mp4"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(vid_bytes)
+            tmp_path = tmp.name
+
+        cap = cv2.VideoCapture(tmp_path)
+        if not cap.isOpened():
+            yield {"type": "error", "detail": "Could not open video file."}
+            return
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        step = max(1, int(round(fps / max(0.5, sample_fps))))
+
+        tracker = PersonTracker()
+        frame_idx = 0
+        sampled_frames = 0
+        violation_frames = 0
+        best_score = -1
+        best_result = None
+        best_frame_bytes = b""
+        best_raw_frame = None
+
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+
+            if frame_idx % step == 0:
+                res = det.detect(frame, imgsz=800)
+                tracked_workers = tracker.update(res["workers"], frame)
+                summary = tracker.summary()
+                sampled_frames += 1
+
+                current_violators = sum(1 for w in tracked_workers if w["status"] == "VIOLATION")
+                if res["status"] == "VIOLATION":
+                    violation_frames += 1
+
+                frame_bytes = draw_tracked_frame(frame, res["detections"], tracked_workers, summary)
+
+                score = res["counts"]["no_helmet"] * 5 + res["counts"]["no_vest"] * 4 + res["counts"]["Person"]
+                if score > best_score:
+                    best_score = score
+                    best_result = res
+                    best_frame_bytes = frame_bytes
+                    best_raw_frame = frame.copy()
+
+                progress = min(1.0, (frame_idx + 1) / total_frames) if total_frames > 0 else 0.0
+                yield {
+                    "type": "frame",
+                    "sampled_frames": sampled_frames,
+                    "progress": round(progress, 3),
+                    "frame_status": res["status"],
+                    "current_violators": current_violators,
+                    **summary,
+                    "frame_b64": base64.b64encode(frame_bytes).decode("utf-8"),
+                }
+
+            frame_idx += 1
+
+        cap.release()
+
+        if sampled_frames == 0 or best_result is None:
+            yield {"type": "error", "detail": "No frames could be read from the video."}
+            return
+
+        final_summary = tracker.summary()
+        status = (
+            "VIOLATION"
+            if (final_summary["unique_violators"] > 0 or violation_frames > 0)
+            else best_result["status"]
+        )
+        violations = []
+        if final_summary["no_helmet_violators"] > 0:
+            violations.append(f"Missing Helmet ({final_summary['no_helmet_violators']} person(s))")
+        if final_summary["no_vest_violators"] > 0:
+            violations.append(f"Missing Safety Vest ({final_summary['no_vest_violators']} person(s))")
+
+        log_alerts_csv(vid_name or "upload.mp4", best_result["workers"], best_result["stray_violations"])
+
+        alert_sent = False
+        alert_message = ""
+        if send_alert and status == "VIOLATION":
+            alert_sent, alert_message = telegram_bot.send_safety_alert(
+                best_frame_bytes or best_result["annotated_bytes"],
+                violations,
+                best_result["counts"],
+            )
+
+        ok_raw, raw_jpg = cv2.imencode(".jpg", best_raw_frame)
+        raw_keyframe_b64 = base64.b64encode(raw_jpg.tobytes()).decode("utf-8") if ok_raw else ""
+
+        yield {
+            "type": "summary",
+            "status": status,
+            "sampled_frames": sampled_frames,
+            "violation_frames": violation_frames,
+            **final_summary,
+            "violations": violations,
+            "alert_sent": alert_sent,
+            "alert_message": alert_message,
+            "keyframe_b64": base64.b64encode(best_frame_bytes or best_result["annotated_bytes"]).decode("utf-8"),
+            "raw_keyframe_b64": raw_keyframe_b64,
+        }
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def send_alert_image(raw_bytes: bytes, filename: str, mime: str) -> dict:
+    """Send a Telegram safety alert via remote API if configured, otherwise in-process."""
+    if API_URL:
+        return requests.post(
+            f"{API_URL}/alert",
+            files={"file": (filename, raw_bytes, mime)},
+            timeout=30,
+        ).json()
+
+    det = get_local_detector()
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    image_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        return {"alert_sent": False, "alert_message": "Invalid image file."}
+
+    res = det.detect(image_bgr, imgsz=800)
+    ok, msg = telegram_bot.send_safety_alert(res["annotated_bytes"], res["violations"], res["counts"])
+    return {"alert_sent": ok, "alert_message": msg}
 
 
 def guess_mime(filename: str, fallback: str) -> str:
@@ -942,19 +1170,31 @@ def render_ppe_reference_card() -> None:
     )
 
 
-def render_verdict_banner(status: str, missing_gear: list[str], rate: int | None, total_w: int, is_video: bool = False) -> None:
+def render_verdict_banner(
+    status: str,
+    missing_gear: list[str],
+    rate: int | None,
+    total_w: int,
+    is_video: bool = False,
+    safe_w: int | None = None,
+    unsafe_w: int | None = None,
+) -> None:
     if status == "SAFE":
         cls, icon, bar_color = "ss-verdict-safe", ICON_CHECK, "#15803D"
-        title = "Pass — All Clear"
-        sub = "All workers spotted in the clip appear properly equipped." if is_video else "All spotted workers are wearing a hard hat and safety vest."
+        title = f"Safe — {total_w} of {total_w} Workers Compliant" if total_w > 0 else "Safe — All Clear"
+        sub = "0 workers violated safety rules."
     elif status == "UNKNOWN":
         cls, icon, bar_color = "ss-verdict-unknown", ICON_INFO, "#EA580C"
         title = "Unclear — Manual Check Needed"
         sub = "Could not clearly confirm both helmet and vest for every worker."
     else:
         cls, icon, bar_color = "ss-verdict-violation", ICON_ALERT, "#DC2626"
-        title = "Not Safe — Missing PPE Found"
-        sub = f"Missing gear spotted: {', '.join(missing_gear)}" if missing_gear else "One or more workers are missing required safety gear."
+        if unsafe_w is not None and total_w > 0:
+            safe_count = safe_w if safe_w is not None else max(0, total_w - unsafe_w)
+            title = f"{unsafe_w} of {total_w} Workers Violated Rules ({safe_count} Safe, {unsafe_w} Unsafe)"
+        else:
+            title = "Safety Rule Violations Detected"
+        sub = f"Violations found: {', '.join(missing_gear)}" if missing_gear else "One or more workers violated safety rules."
 
     meter_html = ""
     if rate is not None and total_w > 0:
@@ -1149,14 +1389,7 @@ with tab_image:
         if st.button("Check Image", type="primary", disabled=(not health["ready"] or img_bytes is None), key="check_img_btn"):
             with st.spinner("Scanning image for all workers, helmets, and safety vests..."):
                 try:
-                    resp = requests.post(
-                        f"{API_URL}/detect",
-                        files={"file": (img_name, img_bytes, img_mime)},
-                        data={"send_alert": str(auto_alert).lower()},
-                        timeout=90,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
+                    data = run_image_check(img_bytes, img_name, img_mime, auto_alert)
                     st.session_state["img_result"] = data
                     st.session_state["img_checked_at"] = datetime.now().strftime("%H:%M:%S")
                     s = data.get("summary", {})
@@ -1180,12 +1413,18 @@ with tab_image:
 
         if has_result:
             s = result.get("summary", {})
+            workers_list = result.get("workers", [])
+            total_w = s.get("total_workers", len(workers_list))
+            safe_w = s.get("safe_workers", sum(1 for w in workers_list if w.get("status") == "SAFE"))
+            unsafe_w = s.get("violation_workers", sum(1 for w in workers_list if w.get("status") == "VIOLATION"))
             render_verdict_banner(
                 result["status"],
                 result.get("missing_gear", []),
                 rate=s.get("compliance_rate"),
-                total_w=s.get("total_workers", 0),
+                total_w=total_w,
                 is_video=False,
+                safe_w=safe_w,
+                unsafe_w=unsafe_w,
             )
             if result.get("alert_message"):
                 if result.get("alert_sent"):
@@ -1195,9 +1434,9 @@ with tab_image:
 
             c = result["counts"]
             render_kpi_strip([
-                ("Workers Spotted", c.get("Person", 0), "blue"),
-                ("Helmets On", c.get("helmet", 0), "ok"),
-                ("Vests On", c.get("vest", 0), "ok"),
+                ("Total Workers", total_w, "blue"),
+                ("Safe Workers", safe_w, "ok"),
+                ("Unsafe (Violating)", unsafe_w, "danger"),
                 ("Missing Helmet", c.get("no_helmet", 0), "danger"),
                 ("Missing Vest", c.get("no_vest", 0), "danger"),
             ])
@@ -1241,11 +1480,7 @@ with tab_image:
             if st.button("Send Alert to Safety Team", key="photo_alert_btn"):
                 with st.spinner("Sending photo alert..."):
                     try:
-                        r = requests.post(
-                            f"{API_URL}/alert",
-                            files={"file": (img_name, img_bytes, img_mime)},
-                            timeout=30,
-                        ).json()
+                        r = send_alert_image(img_bytes, img_name, img_mime)
                         if r.get("alert_sent"):
                             st.success("Alert sent.")
                         else:
@@ -1312,41 +1547,47 @@ with tab_video:
 
         if start_stream_check:
             try:
-                with requests.post(
-                    f"{API_URL}/detect-video-stream",
-                    files={"file": (vid_name, vid_bytes, vid_mime)},
-                    data={"send_alert": str(auto_alert).lower(), "sample_fps": "4.0"},
-                    stream=True,
-                    timeout=360,
-                ) as resp:
-                    resp.raise_for_status()
-                    final_summary = None
-                    for raw_line in resp.iter_lines(decode_unicode=True):
-                        if not raw_line:
-                            continue
-                        event = json.loads(raw_line)
-                        if event.get("type") == "error":
-                            st.error(event.get("detail", "Could not process video."))
-                            break
-                        if event.get("type") == "frame":
-                            frame_placeholder.image(
-                                base64.b64decode(event["frame_b64"]),
-                                width="stretch",
-                            )
-                            progress_placeholder.progress(
-                                min(1.0, max(0.0, float(event.get("progress", 0.0)))),
-                                text=f"Detecting live... (frame {event.get('sampled_frames', 0)})",
-                            )
-                            with metrics_placeholder.container():
-                                render_kpi_strip([
-                                    ("Workers Spotted", event.get("total_workers", 0), "blue"),
-                                    ("People Violating", event.get("unique_violators", 0), "danger"),
-                                    ("Violating Now", event.get("current_violators", 0), "danger"),
-                                    ("Missing Helmet (People)", event.get("no_helmet_violators", 0), "danger"),
-                                    ("Missing Vest (People)", event.get("no_vest_violators", 0), "danger"),
-                                ])
-                        elif event.get("type") == "summary":
-                            final_summary = event
+                final_summary = None
+
+                def _event_stream():
+                    if API_URL:
+                        with requests.post(
+                            f"{API_URL}/detect-video-stream",
+                            files={"file": (vid_name, vid_bytes, vid_mime)},
+                            data={"send_alert": str(auto_alert).lower(), "sample_fps": "4.0"},
+                            stream=True,
+                            timeout=360,
+                        ) as resp:
+                            resp.raise_for_status()
+                            for raw_line in resp.iter_lines(decode_unicode=True):
+                                if raw_line:
+                                    yield json.loads(raw_line)
+                    else:
+                        yield from iter_local_video_events(vid_bytes, vid_name, auto_alert, sample_fps=4.0)
+
+                for event in _event_stream():
+                    if event.get("type") == "error":
+                        st.error(event.get("detail", "Could not process video."))
+                        break
+                    if event.get("type") == "frame":
+                        frame_placeholder.image(
+                            base64.b64decode(event["frame_b64"]),
+                            width="stretch",
+                        )
+                        progress_placeholder.progress(
+                            min(1.0, max(0.0, float(event.get("progress", 0.0)))),
+                            text=f"Detecting live... (frame {event.get('sampled_frames', 0)})",
+                        )
+                        with metrics_placeholder.container():
+                            render_kpi_strip([
+                                ("Workers Spotted", event.get("total_workers", 0), "blue"),
+                                ("People Violating", event.get("unique_violators", 0), "danger"),
+                                ("Violating Now", event.get("current_violators", 0), "danger"),
+                                ("Missing Helmet (People)", event.get("no_helmet_violators", 0), "danger"),
+                                ("Missing Vest (People)", event.get("no_vest_violators", 0), "danger"),
+                            ])
+                    elif event.get("type") == "summary":
+                        final_summary = event
 
                 progress_placeholder.empty()
                 if final_summary:
@@ -1382,6 +1623,8 @@ with tab_video:
                 rate=rate,
                 total_w=total_w,
                 is_video=True,
+                safe_w=safe_w,
+                unsafe_w=violators,
             )
             if vres.get("alert_message"):
                 if vres.get("alert_sent"):
@@ -1392,8 +1635,9 @@ with tab_video:
             with metrics_placeholder.container():
                 render_kpi_strip([
                     ("Frames Checked", vres.get("sampled_frames", 0), "blue"),
-                    ("Workers Spotted", total_w, "blue"),
-                    ("People Violating", violators, "danger"),
+                    ("Total Workers", total_w, "blue"),
+                    ("Safe Workers", safe_w, "ok"),
+                    ("Unsafe (Violating)", violators, "danger"),
                     ("Missing Helmet (People)", vres.get("no_helmet_violators", 0), "danger"),
                     ("Missing Vest (People)", vres.get("no_vest_violators", 0), "danger"),
                 ])
@@ -1408,11 +1652,7 @@ with tab_video:
                     with st.spinner("Sending key-frame alert..."):
                         try:
                             raw_bytes = base64.b64decode(vres["raw_keyframe_b64"])
-                            r = requests.post(
-                                f"{API_URL}/alert",
-                                files={"file": ("keyframe.jpg", raw_bytes, "image/jpeg")},
-                                timeout=30,
-                            ).json()
+                            r = send_alert_image(raw_bytes, "keyframe.jpg", "image/jpeg")
                             if r.get("alert_sent"):
                                 st.success("Alert sent.")
                             else:
