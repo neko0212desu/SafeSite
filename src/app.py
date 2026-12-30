@@ -862,16 +862,19 @@ def run_image_check(
     send_alert: bool,
     use_remote: bool = False,
 ) -> dict:
-    """Run image PPE check via remote API if healthy, otherwise in-process."""
+    """Run image PPE check via remote API if healthy, falling back to in-process."""
     if use_remote and API_URL:
-        resp = requests.post(
-            f"{API_URL}/detect",
-            files={"file": (img_name, img_bytes, img_mime)},
-            data={"send_alert": str(send_alert).lower()},
-            timeout=90,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = requests.post(
+                f"{API_URL}/detect",
+                files={"file": (img_name, img_bytes, img_mime)},
+                data={"send_alert": str(send_alert).lower()},
+                timeout=45,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            pass
 
     det = get_local_detector()
     arr = np.frombuffer(img_bytes, dtype=np.uint8)
@@ -879,7 +882,7 @@ def run_image_check(
     if image_bgr is None:
         raise ValueError("Invalid image file.")
 
-    res = det.detect(image_bgr, imgsz=800)
+    res = det.detect(image_bgr, conf=0.28, violation_conf=0.20, imgsz=800)
     log_alerts_csv(img_name or "upload.jpg", res["workers"], res["stray_violations"])
 
     alert_sent = False
@@ -1024,13 +1027,18 @@ def iter_local_video_events(
 
 
 def send_alert_image(raw_bytes: bytes, filename: str, mime: str, use_remote: bool = False) -> dict:
-    """Send a Telegram safety alert via remote API if healthy, otherwise in-process."""
+    """Send a Telegram safety alert via remote API if healthy, falling back to in-process."""
     if use_remote and API_URL:
-        return requests.post(
-            f"{API_URL}/alert",
-            files={"file": (filename, raw_bytes, mime)},
-            timeout=30,
-        ).json()
+        try:
+            resp = requests.post(
+                f"{API_URL}/alert",
+                files={"file": (filename, raw_bytes, mime)},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            pass
 
     det = get_local_detector()
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
@@ -1038,7 +1046,7 @@ def send_alert_image(raw_bytes: bytes, filename: str, mime: str, use_remote: boo
     if image_bgr is None:
         return {"alert_sent": False, "alert_message": "Invalid image file."}
 
-    res = det.detect(image_bgr, imgsz=800)
+    res = det.detect(image_bgr, conf=0.28, violation_conf=0.20, imgsz=800)
     ok, msg = telegram_bot.send_safety_alert(res["annotated_bytes"], res["violations"], res["counts"])
     return {"alert_sent": ok, "alert_message": msg}
 
@@ -1416,8 +1424,8 @@ with tab_image:
                         s.get("total_workers", 0),
                         data.get("missing_gear", []),
                     )
-                except Exception:
-                    st.error("Unable to finish the image check. Make sure the backend is running.")
+                except Exception as exc:
+                    st.error(f"Unable to finish the image check: {exc}")
 
     with right_col:
         render_ppe_reference_card()
@@ -1571,19 +1579,22 @@ with tab_video:
 
                 def _event_stream():
                     if health.get("remote") and API_URL:
-                        with requests.post(
-                            f"{API_URL}/detect-video-stream",
-                            files={"file": (vid_name, vid_bytes, vid_mime)},
-                            data={"send_alert": str(auto_alert).lower(), "sample_fps": "2.0"},
-                            stream=True,
-                            timeout=360,
-                        ) as resp:
-                            resp.raise_for_status()
-                            for raw_line in resp.iter_lines(decode_unicode=True):
-                                if raw_line:
-                                    yield json.loads(raw_line)
-                    else:
-                        yield from iter_local_video_events(vid_bytes, vid_name, auto_alert, sample_fps=2.0)
+                        try:
+                            with requests.post(
+                                f"{API_URL}/detect-video-stream",
+                                files={"file": (vid_name, vid_bytes, vid_mime)},
+                                data={"send_alert": str(auto_alert).lower(), "sample_fps": "2.0"},
+                                stream=True,
+                                timeout=60,
+                            ) as resp:
+                                resp.raise_for_status()
+                                for raw_line in resp.iter_lines(decode_unicode=True):
+                                    if raw_line:
+                                        yield json.loads(raw_line)
+                            return
+                        except Exception:
+                            pass
+                    yield from iter_local_video_events(vid_bytes, vid_name, auto_alert, sample_fps=2.0)
 
                 for event in _event_stream():
                     if event.get("type") == "error":
@@ -1623,8 +1634,8 @@ with tab_video:
                         total_w,
                         final_summary.get("violations", []),
                     )
-            except Exception:
-                st.error("Unable to finish checking this video. Make sure the backend is running.")
+            except Exception as exc:
+                st.error(f"Unable to finish checking this video: {exc}")
 
         vres = st.session_state.get("vid_result")
         has_vres = bool(vres and st.session_state.get("vid_name") == vid_name)

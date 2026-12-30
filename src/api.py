@@ -196,7 +196,7 @@ async def detect_ppe(
     conf: float = Form(0.28),
     violation_conf: float = Form(0.30),
     person_conf: float = Form(0.22),
-    imgsz: int = Form(1280),
+    imgsz: int = Form(800),
     send_alert: bool = Form(False),
 ):
     """Detect PPE compliance on a single site photo and return annotated image + worker roster."""
@@ -241,7 +241,7 @@ async def detect_video(
     conf: float = Form(0.28),
     violation_conf: float = Form(0.30),
     person_conf: float = Form(0.22),
-    imgsz: int = Form(1280),
+    imgsz: int = Form(800),
     sample_fps: float = Form(2.0),
     send_alert: bool = Form(False),
 ):
@@ -593,7 +593,7 @@ async def trigger_alert(
     conf: float = Form(0.28),
     violation_conf: float = Form(0.30),
     person_conf: float = Form(0.22),
-    imgsz: int = Form(1280),
+    imgsz: int = Form(800),
 ):
     if not detector.is_loaded:
         raise HTTPException(status_code=503, detail=f"Model not found at '{detector.model_path}'.")
