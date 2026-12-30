@@ -4,6 +4,7 @@ import base64
 import csv
 from datetime import datetime
 import html
+import json
 import os
 from pathlib import Path
 
@@ -452,35 +453,70 @@ with tab_video:
             st.subheader("Uploaded Video")
             st.video(video_bytes)
 
+        with col_frame:
+            st.subheader("Live Detection Playback")
+            frame_placeholder = st.empty()
+            progress_placeholder = st.empty()
+
+        metrics_placeholder = st.empty()
+
         if st.button("Check Video for Safety", type="primary", disabled=not health["ready"]):
-            with st.spinner("Reviewing video moments for helmets and safety vests..."):
-                try:
-                    resp = requests.post(
-                        f"{API_URL}/detect-video",
-                        files={"file": (vname, video_bytes, "video/mp4")},
-                        data={"send_alert": str(auto_alert).lower()},
-                        timeout=180,
-                    )
+            try:
+                with requests.post(
+                    f"{API_URL}/detect-video-stream",
+                    files={"file": (vname, video_bytes, "video/mp4")},
+                    data={"send_alert": str(auto_alert).lower(), "sample_fps": "4.0"},
+                    stream=True,
+                    timeout=300,
+                ) as resp:
                     resp.raise_for_status()
-                    vdata = resp.json()
-                    st.session_state["video_result"] = vdata
+                    final_summary = None
+                    for raw_line in resp.iter_lines(decode_unicode=True):
+                        if not raw_line:
+                            continue
+                        event = json.loads(raw_line)
+                        if event.get("type") == "error":
+                            st.error(event.get("detail", "Could not process video."))
+                            break
+                        if event.get("type") == "frame":
+                            frame_placeholder.image(
+                                base64.b64decode(event["frame_b64"]),
+                                width="stretch",
+                            )
+                            progress_placeholder.progress(
+                                min(1.0, max(0.0, float(event.get("progress", 0.0)))),
+                                text=f"Detecting live... (frame {event.get('sampled_frames', 0)})",
+                            )
+                            with metrics_placeholder.container():
+                                render_metric_cards([
+                                    ("Workers Spotted", event.get("total_workers", 0), "neutral"),
+                                    ("People Violating", event.get("unique_violators", 0), "danger"),
+                                    ("Violating Now", event.get("current_violators", 0), "danger"),
+                                    ("Missing Helmet (People)", event.get("no_helmet_violators", 0), "danger"),
+                                    ("Missing Vest (People)", event.get("no_vest_violators", 0), "danger"),
+                                ])
+                        elif event.get("type") == "summary":
+                            final_summary = event
+
+                progress_placeholder.empty()
+                if final_summary:
+                    st.session_state["video_result"] = final_summary
                     st.session_state["video_name"] = vname
 
                     save_frontend_log(
                         file_name=vname,
                         check_type="Video",
-                        status=vdata["status"],
-                        workers_spotted=vdata.get("keyframe_counts", {}).get("Person", 0),
-                        issues=vdata.get("violations", []),
+                        status=final_summary["status"],
+                        workers_spotted=final_summary.get("total_workers", 0),
+                        issues=final_summary.get("violations", []),
                     )
-                except Exception:
-                    st.error("We couldn't finish checking this video. Please try again.")
+            except Exception:
+                st.error("We couldn't finish checking this video. Please try again.")
 
         vres = st.session_state.get("video_result")
         if vres and st.session_state.get("video_name") == vname:
-            with col_frame:
-                st.subheader("Key Moment Checked")
-                st.image(base64.b64decode(vres["keyframe_b64"]), width="stretch")
+            if vres.get("keyframe_b64"):
+                frame_placeholder.image(base64.b64decode(vres["keyframe_b64"]), width="stretch")
 
             render_status_banner(vres["status"], vres.get("violations", []), is_video=True)
 
@@ -490,12 +526,13 @@ with tab_video:
                 else:
                     st.warning(f"Could not send notification: {vres['alert_message']}")
 
-            render_metric_cards([
-                ("Moments Checked", vres.get("sampled_frames", 0), "neutral"),
-                ("Moments with Issues", vres.get("violation_frames", 0), "danger"),
-                ("Missing Helmet Moments", vres.get("no_helmet_frames", 0), "danger"),
-                ("Missing Vest Moments", vres.get("no_vest_frames", 0), "danger"),
-            ])
+            with metrics_placeholder.container():
+                render_metric_cards([
+                    ("Workers Spotted", vres.get("total_workers", 0), "neutral"),
+                    ("People Violating", vres.get("unique_violators", 0), "danger"),
+                    ("Missing Helmet (People)", vres.get("no_helmet_violators", 0), "danger"),
+                    ("Missing Vest (People)", vres.get("no_vest_violators", 0), "danger"),
+                ])
 
             if vres["status"] == "VIOLATION" and vres.get("raw_keyframe_b64") and health["telegram_ready"]:
                 if st.button("📢 Notify Safety Team on Telegram", key="video_alert_btn"):
